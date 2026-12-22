@@ -52,10 +52,21 @@ it("recognizes JSON whitespace before the object token and finalizes file extent
   });
 });
 
-it("rejects a signature whose declared header exceeds the observed archive", () => {
+it("reports a matched signature with an incomplete header as truncated", () => {
+  const archive = makeArchive();
+  const bytes = archive.subarray(0, archive.length - 1);
+  const probe = createAsarHeaderSignatureProbe();
+  expect(probe.write(bytes)).toMatchObject({ state: "matched" });
+  expect(probe.finish(bytes.length)).toMatchObject({
+    state: "truncated",
+    extents: { archiveBytes: bytes.length },
+  });
+});
+
+it("rejects a declared header that exceeds an archive before the object token is seen", () => {
   const archive = makeArchive();
   const probe = createAsarHeaderSignatureProbe();
-  probe.write(archive);
+  probe.write(archive.subarray(0, 16));
   expect(probe.finish(archive.length - 1)).toMatchObject({
     state: "rejected",
     reason: "archive-too-short",
@@ -69,7 +80,7 @@ it("refuses a header that declares one member name twice", async () => {
   const { handle } = positionalHeader(archive);
   const extents = await admitAsarHeader(handle);
   await expect(readAsarHeader(handle, extents)).rejects.toMatchObject({
-    reason: "format",
+    reason: "malformed",
     message: expect.stringContaining('"a.js"'),
   });
 });
@@ -113,7 +124,7 @@ it("admits the fixed prefix and decodes JSON across short reads without consumin
       extents,
     ),
   ).rejects.toMatchObject({
-    reason: "format",
-    message: expect.stringMatching(/truncated.*header/iu),
+    reason: "integrity",
+    integrityCheck: "read-coverage",
   });
 });

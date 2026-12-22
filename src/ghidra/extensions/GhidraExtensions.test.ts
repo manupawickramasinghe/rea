@@ -82,7 +82,6 @@ describe("optional Ghidra extension refusals", () => {
     );
     expect(host.ok).toBe(false);
     if (!host.ok)
-      // A host restriction is not an execution failure to retry or repair.
       expect(projectAnalysisError(host.error)).toMatchObject({
         code: "capability_unavailable",
         retryable: false,
@@ -109,13 +108,13 @@ describe("optional Ghidra extension refusals", () => {
     if (!architecture.ok)
       expect(projectAnalysisError(architecture.error)).toMatchObject({
         code: "unsupported_target",
-        remediation: {
-          action: expect.stringContaining("omit REA_GHIDRA_NATIVEAOT_JAR"),
-        },
         details: {
           operation: "resolve_analysis_profile",
           path: target.path,
-          reason: expect.stringContaining("x86-64 ELF or native PE"),
+          failure_kind: "unsupported",
+          reason: expect.stringMatching(
+            /x86-64 ELF or native PE.*omit REA_GHIDRA_NATIVEAOT_JAR/su,
+          ),
         },
       });
   });
@@ -215,8 +214,6 @@ describe("optional Ghidra extension boundary", () => {
       await promisify(execFile)("mkfifo", [path]);
       let writerRequired = false;
       let rescueTimer: ReturnType<typeof setTimeout> | undefined;
-      // Release a broken blocking-open implementation so regression failures
-      // do not strand a libuv filesystem worker. Success needs no FIFO peer.
       const rescue = new Promise<void>((resolve) => {
         rescueTimer = setTimeout(() => {
           writerRequired = true;
@@ -344,8 +341,8 @@ describe("Ghidra extension profile and producer validation", () => {
     if (!resolved.ok)
       expect(projectAnalysisError(resolved.error)).toMatchObject({
         code: "unsupported_target",
-        remediation: {
-          action: expect.stringContaining("inspect_managed_artifact"),
+        details: {
+          reason: expect.stringContaining("inspect_managed_artifact"),
         },
       });
   });

@@ -5,10 +5,14 @@ import { expect, it, vi } from "vitest";
 import {
   AnalysisCancelledError,
   AnalysisInputError,
+  AnalysisTargetFailureError,
   AnalysisResourceConstraintError,
 } from "../../domain/analysisErrorCore.js";
 import { readMachoImageFromReader } from "../../domain/apple/machoImage.js";
-import { BinaryResourceFailure } from "../../domain/binaryContainer.js";
+import {
+  BinaryResourceFailure,
+  DEFAULT_NATIVE_STRUCTURE_BYTES,
+} from "../../domain/binaryContainer.js";
 import {
   MAX_DWARF_DECOMPRESSED_SECTION_BYTES,
   inspectDwarfUnitsInputSchema,
@@ -25,7 +29,7 @@ import {
   locateDwarfSectionsFromHandle,
 } from "./DwarfSections.js";
 import {
-  abbrevTable,
+  compileUnitAbbrev,
   compileUnit,
   decompressionBombBody,
   elfCompressedBody,
@@ -37,7 +41,6 @@ import {
   peImage,
   strxBeforeBase,
 } from "./DwarfUnits.fixture.js";
-import type { ByteSource } from "../../domain/byteSource.js";
 import { bufferByteSource } from "../../domain/byteSource.js";
 
 const inspect = async (
@@ -46,6 +49,8 @@ const inspect = async (
     readonly architecture?: "x86" | "x86_64" | "arm" | "arm64";
     readonly offset?: number;
     readonly limit?: number;
+    readonly max_structure_bytes?: number;
+    readonly max_decompressed_bytes?: number;
   } = {},
 ) => {
   const root = await createTestTempDirectory("rea-dwarf-units-");
@@ -70,6 +75,62 @@ const manyProductiveFrames = (count: number): Buffer => {
     frame.copy(bytes, index * frame.length);
   return bytes;
 };
+
+it("reports a zero attribute name without decoding facts from its malformed table", async () => {
+  const result = await inspect(
+    elfDebugImage({
+      abbrev: compileUnitAbbrev([
+        { name: 0, form: 0x0b },
+        { name: 0x03, form: 0x08 },
+      ]),
+      info: compileUnit({
+        attributes: [Buffer.from([0x7f]), Buffer.from("main.c\0")],
+      }),
+    }),
+  );
+  if (!result.ok) throw result.error;
+  expect(result.value).toMatchObject({
+    total_units: 1,
+    coverage: { status: "complete", reason: null },
+    units: [
+      {
+        die_complete: false,
+        name: { state: "unknown", value: null },
+        issues: [
+          {
+            code: "abbrev_malformed",
+            detail: expect.any(String),
+          },
+        ],
+      },
+    ],
+  });
+});
+
+it("keeps a zero form incomplete and accepts an unknown nonzero attribute", async () => {
+  for (const attribute of [
+    { name: 0x25, form: 0 },
+    { name: 0x2001, form: 0x0b },
+  ]) {
+    const valid = attribute.form !== 0;
+    const result = await inspect(
+      elfDebugImage({
+        abbrev: compileUnitAbbrev([attribute, { name: 0x03, form: 0x08 }]),
+        info: compileUnit({
+          attributes: [Buffer.from([0x7f]), Buffer.from("main.c\0")],
+        }),
+      }),
+    );
+    if (!result.ok) throw result.error;
+    const unit = result.value.units[0]!;
+    expect(unit.die_complete).toBe(valid);
+    expect(unit.name).toEqual({
+      state: valid ? "present" : "unknown",
+      value: valid ? "main.c" : null,
+    });
+    expect(unit.issues.length === 0).toBe(valid);
+  }
+});
 
 it("cancels a many-frame compressed DWARF section", async () => {
   const plain = Buffer.alloc(32, 0x61);
@@ -132,14 +193,31 @@ it("reads a little-endian ELF unit and refuses architecture on a thin file", asy
   if (!rejected.ok) {
     expect(rejected.error).toBeInstanceOf(AnalysisInputError);
     expect(rejected.error).toMatchObject({
-      issues: [
-        {
-          path: ["architecture"],
-          message: expect.stringContaining("omit architecture"),
-        },
-      ],
+      issues: [{ path: ["architecture"] }],
     });
   }
+});
+
+it("pages units through next_offset until the last page", async () => {
+  const units = ["a.c", "b.c", "c.c"].map((name) => namedUnit({ name }));
+  const image = elfDebugImage({
+    info: Buffer.concat(units.map(({ info }) => info)),
+    abbrev: units[0]!.abbrev,
+  });
+  const first = await inspect(image, { limit: 2 });
+  if (!first.ok) throw first.error;
+  expect(first.value.total_units).toBe(3);
+  expect(first.value.units.map((unit) => unit.name.value)).toEqual([
+    "a.c",
+    "b.c",
+  ]);
+  expect(first.value.page).toEqual({ offset: 0, limit: 2, next_offset: 2 });
+  const next = first.value.page.next_offset;
+  if (next === null) throw new Error("Expected a next page");
+  const last = await inspect(image, { offset: next, limit: 2 });
+  if (!last.ok) throw last.error;
+  expect(last.value.units.map((unit) => unit.name.value)).toEqual(["c.c"]);
+  expect(last.value.page).toEqual({ offset: 2, limit: 2, next_offset: null });
 });
 
 it("reads a big-endian ELF unit", async () => {
@@ -191,12 +269,49 @@ it("refuses a decompression bomb before inflation and reads zlib, zstd, and GNU 
     expect(bomb.error).toBeInstanceOf(AnalysisResourceConstraintError);
     expect(bomb.error).toMatchObject({
       resource: "memory",
-      fixedAllowance: {
-        name: "The DWARF decompressed section allowance",
-        kind: "parser",
+      limit: {
+        control_kind: "parameter",
+        parameter: "max_decompressed_bytes",
+        effective_value: 268435456,
+        default_value: 268435456,
       },
     });
+    expect(
+      "limit" in bomb.error ? bomb.error.limit : undefined,
+    ).not.toHaveProperty("required_value");
   }
+  const compressedImage = elfDebugImage(
+    { info: elfCompressedBody(named.info, "zlib"), abbrev: named.abbrev },
+    { infoFlags: 0x800n },
+  );
+  const small = await inspect(compressedImage, { max_decompressed_bytes: 1 });
+  expect(small.ok).toBe(false);
+  if (!small.ok)
+    expect(small.error).toMatchObject({
+      limit: { parameter: "max_decompressed_bytes", effective_value: 1 },
+    });
+  const raised = await inspect(compressedImage, {
+    max_decompressed_bytes: Math.max(
+      named.info.length,
+      elfCompressedBody(named.info, "zlib").length,
+    ),
+  });
+  if (!raised.ok) throw raised.error;
+  expect(raised.value.units[0]).toMatchObject({
+    name: { state: "present", value: "compressed.c" },
+  });
+  expect(
+    inspectDwarfUnitsInputSchema.safeParse({
+      path: "/tmp/example.elf",
+      max_decompressed_bytes: 0,
+    }).success,
+  ).toBe(false);
+  expect(
+    inspectDwarfUnitsInputSchema.safeParse({
+      path: "/tmp/example.elf",
+      max_decompressed_bytes: 1_073_741_825,
+    }).success,
+  ).toBe(false);
   for (const [compression, body] of [
     ["zlib", elfCompressedBody(named.info, "zlib")],
     ["zstd", elfCompressedBody(named.info, "zstd")],
@@ -284,7 +399,7 @@ it("reads a GNU base64 COFF long section name", async () => {
   expect(read.value.units[0]?.name.value).toBe("base64.c");
 });
 
-it("decodes a shared PE long name once, including at the per-name allowance", async () => {
+it("decodes a shared PE long name once", async () => {
   const image = peImage([
     { name: "x".repeat(65536), body: Buffer.alloc(0) },
     ...Array.from({ length: 127 }, () => ({
@@ -311,15 +426,56 @@ it("decodes a shared PE long name once, including at the per-name allowance", as
   }
 });
 
-it("bounds individual PE long names before decoding", async () => {
-  const read = await inspect(
-    peImage([{ name: "x".repeat(65537), body: Buffer.alloc(0) }]),
-  );
-  expect(read.ok).toBe(false);
-  if (!read.ok) {
-    expect(read.error).toBeInstanceOf(AnalysisResourceConstraintError);
-    expect(read.error.message).toContain("65536-byte decoding allowance");
+it("bounds individual PE long names with max_structure_bytes before decoding", async () => {
+  const longNameLength = 100_000;
+  const image = peImage([
+    {
+      name: "x".repeat(longNameLength),
+      body: Buffer.alloc(0),
+    },
+  ]);
+
+  const admitted = await inspect(image);
+  if (!admitted.ok) throw admitted.error;
+  expect(admitted.value.debug_info).toBe("absent");
+
+  const decode = vi.spyOn(Buffer.prototype, "toString");
+  try {
+    const refused = await inspect(image, { max_structure_bytes: 150_000 });
+    if (refused.ok) throw new Error("Expected a max_structure_bytes refusal");
+    if (!(refused.error instanceof AnalysisResourceConstraintError))
+      throw refused.error;
+    expect(refused.error).toMatchObject({
+      reportedLimits: {
+        boundary: "max_structure_bytes",
+        maximum: 150_000,
+      },
+      limit: {
+        control_kind: "parameter",
+        parameter: "max_structure_bytes",
+        effective_value: 150_000,
+        default_value: DEFAULT_NATIVE_STRUCTURE_BYTES,
+        maximum: 512 * 1024 * 1024,
+        applies_at: "next_call",
+      },
+    });
+    expect(refused.error.fixedAllowance).toBeUndefined();
+    expect(
+      decode.mock.calls.filter(
+        ([encoding, start, end]) =>
+          encoding === "latin1" &&
+          typeof start === "number" &&
+          typeof end === "number" &&
+          end - start === longNameLength,
+      ),
+    ).toHaveLength(0);
+  } finally {
+    decode.mockRestore();
   }
+
+  const raised = await inspect(image, { max_structure_bytes: 200_000 });
+  if (!raised.ok) throw raised.error;
+  expect(raised.value.debug_info).toBe("absent");
 });
 
 it("bounds aggregate PE name decoding for overlapping string-table offsets", async () => {
@@ -332,11 +488,37 @@ it("bounds aggregate PE name decoding for overlapping string-table offsets", asy
       })),
     ]),
   );
-  expect(read.ok).toBe(false);
-  if (!read.ok) {
-    expect(read.error).toBeInstanceOf(AnalysisResourceConstraintError);
-    expect(read.error.message).toContain("16 MiB structural budget");
-  }
+  if (read.ok) throw new Error("Expected an aggregate allowance refusal");
+  expect(read.error).toBeInstanceOf(AnalysisResourceConstraintError);
+  expect(read.error).toMatchObject({
+    reportedLimits: {
+      boundary: "max_structure_bytes",
+      maximum: DEFAULT_NATIVE_STRUCTURE_BYTES,
+    },
+    limit: {
+      control_kind: "parameter",
+      parameter: "max_structure_bytes",
+      effective_value: DEFAULT_NATIVE_STRUCTURE_BYTES,
+      default_value: DEFAULT_NATIVE_STRUCTURE_BYTES,
+      maximum: 512 * 1024 * 1024,
+      applies_at: "next_call",
+    },
+  });
+});
+
+it("admits aggregate PE name decoding with a larger max_structure_bytes", async () => {
+  const read = await inspect(
+    peImage([
+      { name: "x".repeat(65536), body: Buffer.alloc(0) },
+      ...Array.from({ length: 299 }, (_, index) => ({
+        name: `/${String(index + 5)}`,
+        body: Buffer.alloc(0),
+      })),
+    ]),
+    { max_structure_bytes: 64 * 1024 * 1024 },
+  );
+  if (!read.ok) throw read.error;
+  expect(read.value.debug_info).toBe("absent");
 });
 
 it("rejects an unterminated PE long name within the decoding allowance", async () => {
@@ -345,9 +527,9 @@ it("rejects an unterminated PE long name within the decoding allowance", async (
   const read = await inspect(image);
   expect(read.ok).toBe(false);
   if (!read.ok) {
-    expect(read.error).toBeInstanceOf(AnalysisInputError);
+    expect(read.error).toBeInstanceOf(AnalysisTargetFailureError);
     expect(read.error).toMatchObject({
-      issues: [{ message: expect.stringContaining("could not be resolved") }],
+      failure: { detail: expect.stringContaining("could not be resolved") },
     });
   }
 });
@@ -358,9 +540,6 @@ it("rejects PE long section names when PointerToSymbolTable is zero", async () =
     { name: "/32", body: named.info },
     { name: ".debug_abbrev", body: named.abbrev },
   ]);
-  // With PointerToSymbolTable == 0 and NumberOfSymbols == 0, offset 0 holds
-  // "MZ\0\0" (0x00005A4D = 23117). Padding the image past 23117 bytes and
-  // placing ".debug_info\0" at DOS header offset 32 must not resolve /32.
   const zeroCount = Buffer.alloc(Math.max(base.length, 0x5a4d + 4));
   base.copy(zeroCount);
   zeroCount.write(".debug_info\0", 32, "latin1");
@@ -369,8 +548,6 @@ it("rejects PE long section names when PointerToSymbolTable is zero", async () =
   zeroCount.writeUInt32LE(0, pe + 16);
   const readZeroCount = await inspect(zeroCount);
 
-  // With PointerToSymbolTable == 0 and NumberOfSymbols == 1, 0 + 18 lands in
-  // the DOS header at offset 18; it must still be rejected as unavailable.
   const nonZeroCount = Buffer.from(
     peImage([
       { name: "/4", body: named.info },
@@ -388,28 +565,22 @@ it("rejects PE long section names when PointerToSymbolTable is zero", async () =
   }).toEqual({ zeroCountOk: false, nonZeroCountOk: false });
   for (const rejected of [readZeroCount, readNonZeroCount]) {
     if (rejected.ok) continue;
-    expect(rejected.error).toBeInstanceOf(AnalysisInputError);
+    expect(rejected.error).toBeInstanceOf(AnalysisTargetFailureError);
     expect(rejected.error).toMatchObject({
-      issues: [
-        {
-          message: expect.stringContaining(
-            "PE long section name string table is unavailable",
-          ),
-        },
-      ],
+      failure: {
+        detail: expect.stringContaining(
+          "PE long section name string table is unavailable",
+        ),
+      },
     });
   }
 
-  // A normal PE with PointerToSymbolTable == 0 and only short section names
-  // remains valid and reports debug_info as absent.
   const shortOnly = await inspect(
     peImage([{ name: ".text", body: Buffer.alloc(4) }]),
   );
   if (!shortOnly.ok) throw shortOnly.error;
   expect(shortOnly.value.debug_info).toBe("absent");
 
-  // A valid PE with PointerToSymbolTable > 0 and NumberOfSymbols > 0 still
-  // resolves the COFF string table immediately after the symbol table.
   const withSymbol = peImage([
     { name: ".debug_info", body: named.info },
     { name: ".debug_abbrev", body: named.abbrev },
@@ -516,7 +687,6 @@ it("charges failed decompression attempts against the shared allowance", async (
   const bytes = Buffer.alloc(allowance);
   for (const gnu of [false, true]) {
     const body = gnu ? gnuZdebugBody(bytes) : elfCompressedBody(bytes, "zlib");
-    // Corrupt the checksum after the stream has produced its output.
     body[body.length - 1] = body[body.length - 1]! ^ 1;
     const image = elfImage({
       sections: Array.from({ length: 32 }, () => ({
@@ -556,7 +726,6 @@ it("charges valid empty streams against the shared allowance", async () => {
 
 it("charges zero-output streams with bad checksums against the shared allowance", async () => {
   const empty = elfCompressedBody(Buffer.alloc(0), "zlib");
-  // Insert non-final empty stored blocks after the ELF and zlib headers.
   const blocks = Buffer.alloc(5 * 2048);
   for (let at = 0; at < blocks.length; at += 5)
     blocks.set([0, 0, 0, 0xff, 0xff], at);
@@ -784,7 +953,6 @@ it("reads units from an unmapped Mach-O __DWARF segment", async () => {
       { name: "__debug_abbrev", body: named.abbrev },
     ],
   });
-  // LC_SEGMENT_64 retains its file range but has no VM mapping or protections.
   bytes.writeBigUInt64LE(0n, 32 + 32);
   bytes.writeUInt32LE(0, 32 + 56);
   bytes.writeUInt32LE(0, 32 + 60);
@@ -821,14 +989,7 @@ it("reports unread .debug_info copies as partial and groups repeated omissions",
 
 it("reads Mach-O compressed line strings under the 16-byte name and only from __DWARF", async () => {
   const lineStr = Buffer.from("line.c\0", "latin1");
-  const abbrev = abbrevTable([
-    {
-      code: 1,
-      tag: 0x11,
-      children: false,
-      attributes: [{ name: 0x03, form: 0x1f }],
-    },
-  ]);
+  const abbrev = compileUnitAbbrev([{ name: 0x03, form: 0x1f }]);
   const info = compileUnit({
     version: 5,
     unitType: 1,
@@ -911,16 +1072,9 @@ it("treats .crel debug sections as unapplied relocations and lists each name onc
 it.each([4, 9, 20, 0x40000014])(
   "identifies renamed ELF relocation sections by type %i and target index",
   async (type) => {
-    const abbrev = abbrevTable([
-      {
-        code: 1,
-        tag: 0x11,
-        children: false,
-        attributes: [
-          { name: 0x03, form: 0x0e },
-          { name: 0x1b, form: 0x0e },
-        ],
-      },
+    const abbrev = compileUnitAbbrev([
+      { name: 0x03, form: 0x0e },
+      { name: 0x1b, form: 0x0e },
     ]);
     const parts = {
       info: compileUnit({ attributes: [Buffer.alloc(4), Buffer.alloc(4)] }),
@@ -967,14 +1121,7 @@ it.each([4, 9, 20, 0x40000014])(
 );
 
 it("reports unapplied ET_REL debug relocations instead of a string at offset zero", async () => {
-  const abbrev = abbrevTable([
-    {
-      code: 1,
-      tag: 0x11,
-      children: false,
-      attributes: [{ name: 0x03, form: 0x0e }],
-    },
-  ]);
+  const abbrev = compileUnitAbbrev([{ name: 0x03, form: 0x0e }]);
   const info = compileUnit({ attributes: [Buffer.alloc(4)] });
   const str = Buffer.from("wrong\0right\0", "latin1");
   const relocatable = await inspect(

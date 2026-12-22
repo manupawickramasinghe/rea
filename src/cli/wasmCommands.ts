@@ -12,7 +12,6 @@ import {
   runEvidenceInputCommand,
 } from "./evidenceInputCommand.js";
 
-/** Resolve all caller-selected artifact paths through the shared workflow. */
 export const registerWasmCommands = (
   cli: CliInstance,
   logger: Logger,
@@ -51,7 +50,6 @@ export const registerWasmCommands = (
     logger,
     wasmArtifactModule.contract,
     {
-      command: wasmArtifactModule.cliCommand,
       description: "Inspect an explicit local WASM artifact with WABT",
       positionals: ["path"],
       callerPaths: ["path", "glue_paths", "candidate_paths"],

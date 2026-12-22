@@ -5,7 +5,10 @@ import { buffer } from "node:stream/consumers";
 import { setImmediate } from "node:timers/promises";
 import { expect, it } from "vitest";
 
-import type { ArtifactEntry } from "../../../src/resources/ArtifactReader.js";
+import type {
+  ArtifactEntry,
+  ArtifactReaderTraversal,
+} from "../../../src/resources/ArtifactReader.js";
 import { AsarArtifactReader } from "../../../src/artifacts/AsarArtifactReader.js";
 import {
   BLOCK_INTEGRITY_LIMITATION,
@@ -18,6 +21,8 @@ import {
 import { inventoryArtifact } from "../../fixtures/artifactInventory.js";
 import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { extractArtifact } from "../../../src/artifacts/extraction/ArtifactExtraction.js";
+import { artifactOccurrenceAt } from "../../fixtures/artifactEvidence.js";
+import { collectEntries } from "../../fixtures/artifactEntries.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { resolveAsarHeaderAdmission } from "../../../src/resources/index.js";
 
@@ -127,9 +132,6 @@ it.each(["..", ".", "", "a/../b", "a/b", "a\0b"])(
   },
 );
 
-/** Listing failures name the member, then the archive that holds it. The
- * reader may report the canonical spelling of a temporary directory, which can
- * contain spaces, so only the archive name is matched exactly. */
 const inArchive = (message: string, path: string) =>
   expect.stringMatching(
     new RegExp(
@@ -157,7 +159,7 @@ it.each([
     });
     const path = await archiveWith(asarHeaderBytes(json));
     await expect(inventoryArtifact(path)).rejects.toMatchObject({
-      reason: "format",
+      reason: "malformed",
       message: inArchive(message, path),
     });
   },
@@ -168,7 +170,7 @@ it("names the rejected root fields", async () => {
     asarHeaderBytes(JSON.stringify({ files: {}, unpacked: "yes" })),
   );
   await expect(inventoryArtifact(path)).rejects.toMatchObject({
-    reason: "format",
+    reason: "malformed",
     message: inArchive("ASAR root metadata is malformed (unpacked)", path),
   });
 });
@@ -236,8 +238,7 @@ it("preserves POSIX literal backslashes and rejects Windows component separators
   const reader = new AsarArtifactReader(path);
   try {
     const list = async () => {
-      const entries = [];
-      for await (const entry of reader.entries()) entries.push(entry);
+      const entries = await collectEntries(reader);
       return entries;
     };
     if (process.platform === "win32") {
@@ -273,7 +274,6 @@ it("retains inventory facts for members with unreadable packed offsets", async (
       { size: 0, offset, executable: true, integrity },
     ]),
   );
-  // A coerced "01" would point at the end of this real payload.
   const bytes = Buffer.concat([
     asarHeaderBytes(JSON.stringify({ files })),
     Buffer.from("x"),
@@ -291,12 +291,52 @@ it("retains inventory facts for members with unreadable packed offsets", async (
         declaredIntegrity: { algorithm: "sha256", digest },
       });
       await expect(reader.open(entry)).rejects.toMatchObject({
-        reason: "format",
-        message: `ASAR entry range is outside its container: ${entry.path}`,
+        reason: "malformed",
+        parseFailure: { kind: "malformed", format: "asar", field: "offset" },
       });
     }
     expect(seen).toEqual(Object.keys(offsets));
     expect((await readFile(path)).equals(bytes)).toBe(true);
+  } finally {
+    await reader.close();
+  }
+});
+
+it.each([
+  { name: "readable members", second: { size: 4, offset: "4" }, gap: false },
+  {
+    name: "a range past the end",
+    second: { size: 8, offset: "4" },
+    gap: true,
+  },
+  { name: "an invalid offset", second: { size: 4, offset: "04" }, gap: true },
+  { name: "an unusable size", second: { size: "4", offset: "4" }, gap: true },
+])("reports packed coverage with $name", async ({ second, gap }) => {
+  const header = asarHeaderBytes(
+    JSON.stringify({ files: { a: { size: 4, offset: "0" }, b: second } }),
+  );
+  const path = await archiveWith(
+    Buffer.concat([header, Buffer.from("aaaabbbb")]),
+  );
+  const reader = new AsarArtifactReader(path);
+  try {
+    const coverage: ArtifactReaderTraversal[] = [];
+    const paths: string[] = [];
+    for await (const entry of reader.entries(undefined, {
+      onCoverage: (value) => coverage.push(value),
+    }))
+      paths.push(entry.path);
+    expect(paths).toEqual(["a", "b"]);
+    expect(coverage).toEqual([
+      gap
+        ? {
+            status: "unknown",
+            limitations: [
+              `4 byte(s) in 1 range(s), the first at offset ${String(header.length + 4)}, lie after the ASAR header outside every readable packed member and were not exposed as entries.`,
+            ],
+          }
+        : { status: "complete", limitations: [] },
+    ]);
   } finally {
     await reader.close();
   }
@@ -307,7 +347,6 @@ const invalidSize = (declared: string) =>
 const unretainedSize =
   "ASAR entry declares a numeric size outside the safe-integer range; its exact source value was not retained.";
 
-// Header spellings, so values JSON.parse rounds or overflows stay exact here.
 const invalidSizes = [
   ["-1000", invalidSize("size -1000")],
   ["1.5", invalidSize("size 1.5")],
@@ -337,7 +376,6 @@ const invalidSizes = [
 ] as const;
 
 it("keeps invalid ASAR sizes unavailable while reading valid packed siblings", async () => {
-  // Figma Desktop ships .codesign with size -1000 and the empty-input digest.
   const empty = createHash("sha256").update("").digest("hex");
   const payload = Buffer.from("console.log(1);\n");
   const digest = createHash("sha256").update(payload).digest("hex");
@@ -436,7 +474,6 @@ it("reads unpacked members and lists directories whose declared size is invalid"
   const inventory = await inventoryArtifact(path);
   const occurrence = (name: string) =>
     inventory.occurrences.find((row) => row.logical_path === name);
-  // Unpacked bytes come from the companion file, not a packed range.
   expect(occurrence("companion")).toMatchObject({
     declared_size: null,
     unpacked: true,
@@ -474,8 +511,7 @@ it("preserves directory and link priority with unrecognized integrity declaratio
   const path = await archiveWith(bytes);
   const reader = new AsarArtifactReader(path);
   try {
-    const entries = [];
-    for await (const entry of reader.entries()) entries.push(entry);
+    const entries = await collectEntries(reader);
     expect(entries).toMatchObject([
       {
         path: "directory",
@@ -554,13 +590,7 @@ it("retains uninterpreted integrity declarations through packed and unpacked inv
   await mkdir(`${path}.unpacked`);
   await writeFile(join(`${path}.unpacked`, "companion"), payload);
   const inventory = await inventoryArtifact(path);
-  const occurrence = (name: string) => {
-    const result = inventory.occurrences.find(
-      (row) => row.logical_path === name,
-    );
-    if (result === undefined) throw new Error(`Missing ${name}`);
-    return result;
-  };
+  const occurrence = (name: string) => artifactOccurrenceAt(inventory, name);
   expect(occurrence("absent").declared_integrity).toBeUndefined();
   expect(occurrence("absent").limitations).toEqual([]);
   expect(occurrence("valid").declared_integrity).toEqual({
@@ -609,9 +639,11 @@ it("retains uninterpreted integrity declarations through packed and unpacked inv
         expect((await readFile(join(outputRoot, name))).equals(payload)).toBe(
           true,
         );
-        expect(extracted.limitations).toContain(
-          `${name}: ${occurrence(name).limitations[0]}`,
-        );
+        expect(
+          extracted.artifacts.find(
+            ({ relative_path }) => relative_path === name,
+          )?.limitations,
+        ).toContain(occurrence(name).limitations[0]);
       }
     } finally {
       await resources.close();
